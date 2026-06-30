@@ -6,11 +6,6 @@ build/
 *.class
 *.jar
 
-# Private source tree for local builds
-src/
-stubs/
-build.ps1
-
 # Signing keys
 *.keystore
 *.jks

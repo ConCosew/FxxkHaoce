@@ -2,8 +2,9 @@
 
 用于测试用途的好策 Android 客户端 LSPosed 模块。
 
-本模块作用于 `app.haoce.com`，测试app版本为4.1.7，用于在授权测试环境中绕过目标 App 的部分运行时检测与限制，包括无障碍检测、屏幕固定、隐藏导航栏、截图/录屏相关限制、截图上传与截图监听等行为。
+本模块作用于 `app.haoce.com`，测试 App 版本为 `4.1.7`，用于在授权测试环境中绕过目标 App 的部分运行时检测与限制，包括无障碍检测、屏幕固定、隐藏导航栏、截图/录屏相关限制、截图上传与截图监听等行为。
 
+> 仅供测试使用，请勿用于考试作弊，后果自负。
 
 ## 免责声明
 
@@ -36,19 +37,78 @@
 | 最低 Android SDK | 23 |
 | Xposed 最低版本 | 82 |
 
-## 下载
+## 仓库
 
-请在 GitHub Releases 中下载最新版 APK：
+- 源码仓库：`https://github.com/YSJohnson/FxxkHaoce`
+- LSPosed 模块仓库：`https://github.com/Xposed-Modules-Repo/com.ysj.fxxk.haoce`
 
-```text
-FxxkHaoce.apk
-```
-
-当前版本对应的 Release Tag：
+## 目录结构
 
 ```text
-1-1.2.1
+FxxkHaoce/
+├── build.ps1
+├── LICENSE
+├── README.md
+├── SUMMARY
+├── src/
+│   └── main/
+│       ├── AndroidManifest.xml
+│       ├── assets/
+│       ├── java/com/ysj/fxxk/haoce/HaoCeHook.java
+│       └── res/values/
+└── stubs/
+    └── de/robv/android/xposed/
 ```
+
+## 环境要求
+
+- Windows PowerShell
+- JDK，需包含 `javac`、`jar`、`keytool`
+- Android SDK，需包含：
+  - `aapt2`
+  - `d8`
+  - `zipalign`
+  - `apksigner`
+- 已 Root 的 Android 测试机
+- 已安装并启用 LSPosed
+
+`build.ps1` 会按以下顺序查找 Android SDK：
+
+1. `ANDROID_HOME`
+2. `ANDROID_SDK_ROOT`
+3. `%LOCALAPPDATA%\Android\Sdk`
+
+## 构建
+
+```powershell
+.\build.ps1
+```
+
+构建产物：
+
+```text
+build/FxxkHaoce.apk
+```
+
+构建脚本会自动完成 Java 编译、资源打包、生成 `classes.dex`、zipalign、APK 签名和签名验证。
+
+## 安装
+
+通过 ADB 安装：
+
+```powershell
+adb install -r .\build\FxxkHaoce.apk
+```
+
+或者从 GitHub Releases 下载最新版 APK 后在手机上安装。
+
+安装后：
+
+1. 打开 LSPosed。
+2. 启用 `FxxkHaoce` 模块。
+3. 作用域选择 `好策` / `app.haoce.com`。
+4. 强行停止好策 App。
+5. 重新打开好策 App。
 
 如果 Hook 成功，启动时会看到：
 
@@ -68,4 +128,22 @@ HaoCe hook 已生效
 - 用户手动截图产生的媒体库变化不会上报给 App 截图监听器。
 - 目标 App 不再阻止用户截图。
 
+## Release
 
+当前版本对应的 Release Tag：
+
+```text
+1-1.2.1
+```
+
+Release 附件：
+
+```text
+FxxkHaoce.apk
+```
+
+## 说明
+
+本模块只在 LSPosed 作用域内作用于目标 App 进程，不修改目标 APK、不修改系统框架文件，也不会影响作用域之外的系统截图行为。
+
+目标 App 后续更新后，相关检测逻辑可能变化，模块效果可能失效。
