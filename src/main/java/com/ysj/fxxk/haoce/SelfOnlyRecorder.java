@@ -9,6 +9,7 @@ import android.media.projection.MediaProjectionManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.IBinder;
+import android.view.Window;
 
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.InvocationTargetException;
@@ -48,6 +49,11 @@ final class SelfOnlyRecorder {
     private static final String DEFAULT_PATH =
             "/sdcard/DCIM/FxxkHaoce/screen-" + System.currentTimeMillis() + ".mp4";
 
+    // WindowManager.LayoutParams.FLAG_SECURE. A secure window cannot be the
+    // target of Android 14 single-app capture: the consent dialog marks such
+    // an app as "not supported". HaoCe sets this via Record.setWindowSecure.
+    private static final int FLAG_SECURE = 0x00002000;
+
     // Window token of the resumed Activity; captured on onResume and also from
     // the caller Context, consumed when the config overload is invoked.
     private static volatile IBinder sWindowToken;
@@ -58,6 +64,7 @@ final class SelfOnlyRecorder {
 
     static void install(ClassLoader classLoader) {
         hookActivityResume();
+        hookSecureFlag(classLoader);
         hookEvidenceCreateIntent(classLoader);
         hookOldRecordEntry(classLoader);
         hookMediaProjectionManager();
@@ -85,12 +92,68 @@ final class SelfOnlyRecorder {
                         Activity a = (Activity) param.thisObject;
                         sWindowToken = tokenFromActivity(a);
                         sResumedActivity = a;
+                        // Ensure the window is not secure when capture starts.
+                        clearSecureFlag(a);
                     }
                 }
             });
             log("hook Activity.onResume ok");
         } catch (Throwable t) {
             log("hook Activity.onResume failed: " + t);
+        }
+    }
+
+    /**
+     * Strip FLAG_SECURE so the system consent dialog allows this app to be
+     * selected for single-app capture. Three layers: Window flag APIs,
+     * Record.setWindowSecure, and an active clear on every Activity resume.
+     */
+    private static void hookSecureFlag(final ClassLoader classLoader) {
+        // Window.addFlags / setFlags: remove FLAG_SECURE from any argument.
+        try {
+            XposedHelpers.findAndHookMethod(Window.class, "addFlags", int.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            param.args[0] = ((Integer) param.args[0]) & ~FLAG_SECURE;
+                        }
+                    });
+            XposedHelpers.findAndHookMethod(Window.class, "setFlags",
+                    int.class, int.class, new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            param.args[0] = ((Integer) param.args[0]) & ~FLAG_SECURE;
+                            param.args[1] = ((Integer) param.args[1]) & ~FLAG_SECURE;
+                        }
+                    });
+            log("hook Window.addFlags/setFlags ok");
+        } catch (Throwable t) {
+            log("hook Window flags failed: " + t);
+        }
+        // Record.setWindowSecure(boolean): no-op, so the app cannot re-add it.
+        try {
+            Class<?> record = XposedHelpers.findClass("com.vip.record.Record", classLoader);
+            XposedHelpers.findAndHookMethod(record, "setWindowSecure",
+                    boolean.class, new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            param.args[0] = Boolean.FALSE;
+                            log("setWindowSecure forced false");
+                        }
+                    });
+        } catch (Throwable t) {
+            log("hook Record.setWindowSecure failed: " + t);
+        }
+    }
+
+    private static void clearSecureFlag(Activity activity) {
+        try {
+            Window w = activity.getWindow();
+            if (w != null) {
+                w.clearFlags(FLAG_SECURE);
+            }
+        } catch (Throwable t) {
+            log("clearSecureFlag failed: " + t);
         }
     }
 

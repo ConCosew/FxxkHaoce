@@ -44,8 +44,14 @@ public final class HaoCeHook implements IXposedHookLoadPackage {
                     | View.SYSTEM_UI_FLAG_IMMERSIVE
                     | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY;
 
+    private static final String SYSTEMUI_PACKAGE = "com.android.systemui";
+
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
+        if (SYSTEMUI_PACKAGE.equals(lpparam.packageName)) {
+            SystemUIPropertyHook.install(lpparam.classLoader);
+            return;
+        }
         if (!TARGET_PACKAGE.equals(lpparam.packageName)) {
             return;
         }

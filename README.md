@@ -156,7 +156,13 @@ AppOps 判定以及所有录屏回调/状态读取伪装成 App 期望的原生�
 
 - 需要 Android 14（API 34）+ 且目标 App `targetSdkVersion >= 34` 才支持单应用捕获；
   低版本系统无此 API，模块保持原行为。
-- 调试日志：logcat 过滤 `[FxxkHaoce][Recorder]`，确认出现
-  `createConfigForWindowToken ok`，否则说明未捕获到窗口 token。
+- **LSPosed 作用域必须同时勾选「系统界面 / com.android.systemui」**：Android 14
+  单应用捕获要求被录制 App 在 manifest 声明 `PROPERTY_SUPPORTS_SINGLE_APP_CAPTURE`，
+  好策未声明，SystemUI 会把该应用标记为“应用不支持”。模块在 SystemUI 进程
+  hook `PackageManager.getProperty` 为目标包伪造该 property。
+- 同时清除好策窗口的 `FLAG_SECURE`，否则 secure 窗口同样会被判定为不支持单应用录制。
+- 调试日志：目标进程过滤 `[FxxkHaoce][Recorder]`，SystemUI 进程过滤
+  `[FxxkHaoce][SysUI]`；确认 `createConfigForWindowToken ok` 与
+  `spoofed PROPERTY_SUPPORTS_SINGLE_APP_CAPTURE=true`。重启 SystemUI 或手机后生效。
 
 目标 App 后续更新后，相关检测逻辑可能变化，模块效果可能失效。

@@ -26,4 +26,8 @@ public final class XposedHelpers {
 
     public static void setStaticObjectField(Class<?> clazz, String fieldName, Object value) {
     }
+
+    public static Object newInstance(Class<?> clazz, Object... args) {
+        return null;
+    }
 }
