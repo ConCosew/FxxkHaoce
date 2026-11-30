@@ -28,3 +28,6 @@ Thumbs.db
 .gradle/
 local.properties
 captures/
+
+# Local verification scratch space
+.verify/

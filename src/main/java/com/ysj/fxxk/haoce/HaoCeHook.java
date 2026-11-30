@@ -34,7 +34,6 @@ public final class HaoCeHook implements IXposedHookLoadPackage {
     private static final String SCREEN_UTIL_CLASS = "com.vip.record.ScreenUtil";
     private static final String SCREENSHOT_LISTENER_CLASS = "com.vip.record.ScreenShotListenManager";
     private static final String SHOTTER_CLASS = "com.vip.record.Shotter";
-    private static final String SCREEN_RECORD_SERVICE_CLASS = "com.vip.record.ScreenRecordService";
     private static final String YIDIAN_SCREENSHOT_CLASS = "com.yidian.module.yidian_screenshot.ScreenshotModule";
     private static final String SERVICE_COMPONENT = TARGET_PACKAGE + "/" + SERVICE_CLASS;
     private static final int LOCK_TASK_MODE_PINNED = 2;
@@ -59,6 +58,7 @@ public final class HaoCeHook implements IXposedHookLoadPackage {
         hookAccessibilitySettingsJump();
         hookSystemUiHiding();
         hookScreenPrivacy(lpparam.classLoader);
+        SelfOnlyRecorder.install(lpparam.classLoader);
         hookStartupToast();
     }
 
@@ -259,10 +259,6 @@ public final class HaoCeHook implements IXposedHookLoadPackage {
                     jsonClass, weexCallbackClass, blockedCallback("截屏已拦截"));
             XposedHelpers.findAndHookMethod(recordClass, "screenshotCamera",
                     jsonClass, weexCallbackClass, blockedCallback("系统截屏已拦截"));
-            XposedHelpers.findAndHookMethod(recordClass, "startScreenRecord",
-                    jsonClass, weexCallbackClass, blockedCallback("录屏已拦截"));
-            XposedHelpers.findAndHookMethod(recordClass, "stopScreenRecord",
-                    weexCallbackClass, blockedCallback("录屏已停止"));
             XposedHelpers.findAndHookMethod(recordClass, "openScreenShotListener",
                     weexCallbackClass, blockedCallback("截屏监听已伪装开启"));
             XposedHelpers.findAndHookMethod(recordClass, "closeScreenShotListener",
@@ -271,18 +267,8 @@ public final class HaoCeHook implements IXposedHookLoadPackage {
                     weexCallbackClass, blockedCallback("开启截屏已伪装成功"));
             XposedHelpers.findAndHookMethod(recordClass, "closeScreenShot",
                     weexCallbackClass, blockedCallback("禁止截屏已伪装成功"));
-            XposedHelpers.findAndHookMethod(recordClass, "onActivityResult",
-                    int.class, int.class, Intent.class, new XC_MethodHook() {
-                        @Override
-                        protected void beforeHookedMethod(MethodHookParam param) {
-                            int requestCode = (Integer) param.args[0];
-                            if (requestCode == 10387 || requestCode == 1) {
-                                param.setResult(null);
-                            }
-                        }
-                    });
 
-            log("record plugin privacy hooks installed");
+            log("record plugin privacy hooks installed; recording passthrough enabled");
         } catch (Throwable t) {
             log("record plugin privacy hooks failed: " + t);
         }
@@ -316,25 +302,6 @@ public final class HaoCeHook implements IXposedHookLoadPackage {
 
     private static void hookScreenRecordBackstops(ClassLoader classLoader) {
         try {
-            Class<?> screenUtilClass = XposedHelpers.findClass(SCREEN_UTIL_CLASS, classLoader);
-
-            XposedHelpers.findAndHookMethod(screenUtilClass, "startScreenRecord",
-                    Activity.class, int.class, beforeReturn(null));
-            XposedHelpers.findAndHookMethod(screenUtilClass, "setUpData",
-                    int.class, Intent.class, beforeReturn(null));
-            XposedHelpers.findAndHookMethod(screenUtilClass, "stopScreenRecord",
-                    beforeReturn(null));
-            XposedHelpers.findAndHookMethod(screenUtilClass, "getScreenRecordFilePath",
-                    constant(null));
-            XposedHelpers.findAndHookMethod(screenUtilClass, "isCurrentRecording",
-                    constant(false));
-
-            log("screen util backstop hooks installed");
-        } catch (Throwable t) {
-            log("screen util backstop hooks failed: " + t);
-        }
-
-        try {
             Class<?> shotterClass = XposedHelpers.findClass(SHOTTER_CLASS, classLoader);
             Class<?> onShotListenerClass = XposedHelpers.findClass(SHOTTER_CLASS + "$OnShotListener", classLoader);
 
@@ -346,23 +313,6 @@ public final class HaoCeHook implements IXposedHookLoadPackage {
             log("shotter backstop hooks installed");
         } catch (Throwable t) {
             log("shotter backstop hooks failed: " + t);
-        }
-
-        try {
-            Class<?> serviceClass = XposedHelpers.findClass(SCREEN_RECORD_SERVICE_CLASS, classLoader);
-
-            XposedHelpers.findAndHookMethod(serviceClass, "setResultData",
-                    int.class, Intent.class, beforeReturn(null));
-            XposedHelpers.findAndHookMethod(serviceClass, "startRecord",
-                    constant(false));
-            XposedHelpers.findAndHookMethod(serviceClass, "stopRecord",
-                    String.class, constant(false));
-            XposedHelpers.findAndHookMethod(serviceClass, "isReady",
-                    constant(false));
-
-            log("screen record service backstop hooks installed");
-        } catch (Throwable t) {
-            log("screen record service backstop hooks failed: " + t);
         }
     }
 
