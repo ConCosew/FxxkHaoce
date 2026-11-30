@@ -3,6 +3,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+: "${ANDROID_HOME:=/usr/local/lib/android/sdk}"
+export ANDROID_HOME
 PLATFORM="$ANDROID_HOME/platforms/android-35"
 BUILD_TOOLS="$ANDROID_HOME/build-tools/35.0.0"
 
