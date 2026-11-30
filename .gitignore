@@ -31,3 +31,8 @@ captures/
 
 # Local verification scratch space
 .verify/
+
+# Reverse-engineering case workspace and provided samples
+.reverse-case/
+base.apk
+*.apk

@@ -2,16 +2,19 @@ package com.ysj.fxxk.haoce;
 
 import android.app.Activity;
 import android.app.AppOpsManager;
+import android.content.Context;
+import android.content.ContextWrapper;
 import android.content.Intent;
 import android.media.projection.MediaProjection;
 import android.media.projection.MediaProjectionManager;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.IBinder;
 
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
-import java.util.HashMap;
 import java.util.Map;
 
 import de.robv.android.xposed.XC_MethodHook;
@@ -19,183 +22,151 @@ import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 
 /**
- * Makes the system screen-capture consent flow bind to this app only
- * ("record just this app"), and normalises every callback the app observes
- * into the success shape it originally expects. The real capture runs
- * underneath; nothing is short-circuited.
+ * Makes the system screen-capture consent flow offer "record just this app",
+ * and disguises every app callback as the native success shape.
+ *
+ * Verified against base.apk (SHA256 6e5782bc...b272, 4 dex):
+ *  - new UTS path: uts.sdk.modules.hcExamEvidenceRecorder.EvidenceRecorderNative
+ *      .createScreenCaptureIntent(Context) calls, on SDK>=34,
+ *      MediaProjectionConfig.createConfigForDefaultDisplay() -> full screen.
+ *  - old path: com.vip.record.ScreenUtil.startScreenRecord(Activity,int)
+ *      calls MediaProjectionManager.createScreenCaptureIntent() (no config).
+ *
+ * Fix: capture the caller Activity's window token, then swap the config passed
+ * to MediaProjectionManager.createScreenCaptureIntent(config) for
+ * createConfigForWindowToken(token), which makes the consent dialog offer the
+ * single-app ("this application only") target.
  */
 final class SelfOnlyRecorder {
     private static final String TAG = "[FxxkHaoce][Recorder]";
     private static final String TARGET_PACKAGE = "app.haoce.com";
 
-    // MediaProjectionManager.EXTRA_PACKAGE_NAME: SystemUI reads this to bind the
-    // consent dialog to a single app (Android 14+ "record this app only").
-    private static final String EXTRA_PACKAGE_NAME =
-            "android.media.projection.extra.PACKAGE_NAME";
+    private static final String CLASS_EVIDENCE_NATIVE =
+            "uts.sdk.modules.hcExamEvidenceRecorder.EvidenceRecorderNative";
+    private static final String MEDIA_PROJECTION_CONFIG =
+            "android.media.projection.MediaProjectionConfig";
+
+    private static final int PROJECTION_REQ = 1001;
+    private static final String DEFAULT_PATH =
+            "/sdcard/DCIM/FxxkHaoce/screen-" + System.currentTimeMillis() + ".mp4";
+
+    // Window token of the Activity that requested capture; captured before the
+    // app builds the intent, consumed when the config overload is invoked.
+    private static volatile IBinder sWindowToken;
 
     private SelfOnlyRecorder() {
     }
 
     static void install(ClassLoader classLoader) {
-        hookCreateCaptureIntent();
-        hookStartActivityForResult();
-        hookGetMediaProjection();
-        hookProjectionStop();
-        hookAppOps();
+        hookEvidenceCreateIntent(classLoader);
+        hookOldRecordEntry(classLoader);
+        hookMediaProjectionManager();
         hookActivityResult();
-        hookRecordCallbacks(classLoader);
+        hookAppOps();
+        hookOldRecordCallbacks(classLoader);
+        hookEvidenceCallbacks(classLoader);
         hookStatusBridges(classLoader);
-        log("installed (single-app binding + callback disguise)");
+        log("installed (single-app window-token projection + callback disguise)");
     }
 
-    /** Stamp every createScreenCaptureIntent overload with the app binding. */
-    private static void hookCreateCaptureIntent() {
-        XC_MethodHook hook = new XC_MethodHook() {
-            @Override
-            protected void afterHookedMethod(MethodHookParam param) {
-                Object result = param.getResult();
-                if (result instanceof Intent) {
-                    stamp((Intent) result);
-                    log("createScreenCaptureIntent stamped -> " + result);
-                }
-            }
-        };
+    /**
+     * New UTS path entry. Capture the window token from the passed Context
+     * before the app builds its capture intent.
+     */
+    private static void hookEvidenceCreateIntent(ClassLoader classLoader) {
+        try {
+            Class<?> nativeClass = XposedHelpers.findClass(CLASS_EVIDENCE_NATIVE, classLoader);
+            XposedHelpers.findAndHookMethod(nativeClass, "createScreenCaptureIntent",
+                    Context.class, new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            if (param.args != null && param.args.length > 0) {
+                                IBinder token = tokenFromContext(param.args[0]);
+                                if (token != null) {
+                                    sWindowToken = token;
+                                    log("captured window token from EvidenceRecorderNative context");
+                                }
+                            }
+                        }
+                    });
+            log("hook EvidenceRecorderNative.createScreenCaptureIntent ok");
+        } catch (Throwable t) {
+            log("hook EvidenceRecorderNative.createScreenCaptureIntent failed: " + t);
+        }
+    }
+
+    /** Old path entry. Capture the window token from the Activity argument. */
+    private static void hookOldRecordEntry(ClassLoader classLoader) {
+        try {
+            Class<?> util = XposedHelpers.findClass("com.vip.record.ScreenUtil", classLoader);
+            XposedHelpers.findAndHookMethod(util, "startScreenRecord",
+                    Activity.class, int.class, new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            if (param.args != null && param.args.length > 0
+                                    && param.args[0] instanceof Activity) {
+                                IBinder token = tokenFromActivity((Activity) param.args[0]);
+                                if (token != null) {
+                                    sWindowToken = token;
+                                    log("captured window token from ScreenUtil activity");
+                                }
+                            }
+                        }
+                    });
+            log("hook ScreenUtil.startScreenRecord ok");
+        } catch (Throwable t) {
+            log("hook ScreenUtil.startScreenRecord failed: " + t);
+        }
+    }
+
+    /** The real enforcement point: swap config and stamp the resulting intent. */
+    private static void hookMediaProjectionManager() {
+        // No-config overload (old path / legacy devices).
         try {
             XposedHelpers.findAndHookMethod(MediaProjectionManager.class,
-                    "createScreenCaptureIntent", hook);
+                    "createScreenCaptureIntent", new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            if (param.getResult() instanceof Intent) {
+                                stamp((Intent) param.getResult());
+                            }
+                        }
+                    });
             log("hook createScreenCaptureIntent() ok");
         } catch (Throwable t) {
             log("hook createScreenCaptureIntent() failed: " + t);
         }
-        try {
-            XposedHelpers.findAndHookMethod(MediaProjectionManager.class,
-                    "createScreenCaptureIntent", int.class, hook);
-            log("hook createScreenCaptureIntent(int) ok");
-        } catch (Throwable t) {
-            log("hook createScreenCaptureIntent(int) skipped: " + t);
-        }
-    }
 
-    /** Also stamp capture intents that go through Activity.startActivityForResult. */
-    private static void hookStartActivityForResult() {
-        XC_MethodHook hook = new XC_MethodHook() {
-            @Override
-            protected void beforeHookedMethod(MethodHookParam param) {
-                Object first = param.args != null && param.args.length > 0 ? param.args[0] : null;
-                if (first instanceof Intent && isCaptureIntent((Intent) first)) {
-                    stamp((Intent) first);
-                    log("startActivityForResult capture intent stamped");
-                }
-            }
-        };
+        // Config overload (SDK 34+, new path). Replace default-display config
+        // with a window-token config so the dialog offers single-app capture.
         try {
-            XposedHelpers.findAndHookMethod(Activity.class, "startActivityForResult",
-                    Intent.class, int.class, hook);
-        } catch (Throwable t) {
-            log("hook startActivityForResult failed: " + t);
-        }
-        try {
-            XposedHelpers.findAndHookMethod(Activity.class, "startActivityForResult",
-                    Intent.class, int.class, Bundle.class, hook);
-        } catch (Throwable t) {
-            log("hook startActivityForResult(bundle) failed: " + t);
-        }
-    }
-
-    /**
-     * Ensure the approved result intent carries the binding and start tracking
-     * the live projection so status bridges report the truth.
-     */
-    private static void hookGetMediaProjection() {
-        try {
+            Class<?> configClass = XposedHelpers.findClass(MEDIA_PROJECTION_CONFIG,
+                    MediaProjectionManager.class.getClassLoader());
             XposedHelpers.findAndHookMethod(MediaProjectionManager.class,
-                    "getMediaProjection", int.class, Intent.class, new XC_MethodHook() {
+                    "createScreenCaptureIntent", configClass, new XC_MethodHook() {
                         @Override
                         protected void beforeHookedMethod(MethodHookParam param) {
-                            Object data = param.args != null && param.args.length > 1
-                                    ? param.args[1] : null;
-                            if (data instanceof Intent) {
-                                stamp((Intent) data);
-                                log("getMediaProjection result intent stamped");
+                            Object single = singleAppConfig();
+                            if (single != null && param.args != null && param.args.length > 0) {
+                                param.args[0] = single;
+                                log("swapped config -> createConfigForWindowToken");
                             }
                         }
 
                         @Override
                         protected void afterHookedMethod(MethodHookParam param) {
-                            if (param.getResult() instanceof MediaProjection) {
-                                SessionStore.start((MediaProjection) param.getResult());
-                                log("MediaProjection created, session active");
+                            if (param.getResult() instanceof Intent) {
+                                stamp((Intent) param.getResult());
                             }
                         }
                     });
-            log("hook getMediaProjection ok");
+            log("hook createScreenCaptureIntent(config) ok");
         } catch (Throwable t) {
-            log("hook getMediaProjection failed: " + t);
+            log("hook createScreenCaptureIntent(config) failed: " + t);
         }
     }
 
-    /** Stop the session bookkeeping when the app releases the projection. */
-    private static void hookProjectionStop() {
-        try {
-            XposedHelpers.findAndHookMethod(MediaProjection.class, "stop", new XC_MethodHook() {
-                @Override
-                protected void afterHookedMethod(MethodHookParam param) {
-                    SessionStore.stop();
-                    log("MediaProjection stopped, session cleared");
-                }
-            });
-        } catch (Throwable t) {
-            log("hook MediaProjection.stop failed: " + t);
-        }
-    }
-
-    /** Normalise the projection consent op so the single-app grant is accepted. */
-    private static void hookAppOps() {
-        XC_MethodHook allowProjectMedia = new XC_MethodHook() {
-            @Override
-            protected void afterHookedMethod(MethodHookParam param) {
-                if (param.args != null && param.args.length > 0
-                        && isProjectMedia(param.args[0])) {
-                    param.setResult(AppOpsManager.MODE_ALLOWED);
-                }
-            }
-        };
-        // String-op overload (op name "android:project_media").
-        try {
-            XposedHelpers.findAndHookMethod(AppOpsManager.class, "noteOp",
-                    String.class, int.class, String.class, allowProjectMedia);
-            XposedHelpers.findAndHookMethod(AppOpsManager.class, "checkOpNoThrow",
-                    String.class, int.class, String.class, allowProjectMedia);
-            log("hook AppOps(String op) ok");
-        } catch (Throwable t) {
-            log("hook AppOps(String op) failed: " + t);
-        }
-        // Some builds check by numeric op code (PROJECT_MEDIA = 100).
-        XC_MethodHook allowByCode = new XC_MethodHook() {
-            @Override
-            protected void afterHookedMethod(MethodHookParam param) {
-                if (param.args != null && param.args.length > 0
-                        && (Integer.valueOf(100).equals(param.args[0]))) {
-                    param.setResult(AppOpsManager.MODE_ALLOWED);
-                }
-            }
-        };
-        try {
-            XposedHelpers.findAndHookMethod(AppOpsManager.class, "noteOp",
-                    int.class, int.class, String.class, allowByCode);
-            XposedHelpers.findAndHookMethod(AppOpsManager.class, "checkOpNoThrow",
-                    int.class, int.class, String.class, allowByCode);
-            log("hook AppOps(int op) ok");
-        } catch (Throwable t) {
-            log("hook AppOps(int op) failed: " + t);
-        }
-    }
-
-    /**
-     * The app may read the consent result from onActivityResult. Force the
-     * screen-record request codes to RESULT_OK with a single-app-bound data
-     * intent, even if the user dismissed the system dialog.
-     */
+    /** Force screen-record consent results to RESULT_OK with a bound intent. */
     private static void hookActivityResult() {
         XC_MethodHook hook = new XC_MethodHook() {
             @Override
@@ -207,22 +178,21 @@ final class SelfOnlyRecorder {
                 if (!(req instanceof Integer)) {
                     return;
                 }
-                int requestCode = (Integer) req;
-                // 10387 / 1 are the capture request codes used by the record plugin.
-                if (requestCode != 10387 && requestCode != 1) {
+                int code = (Integer) req;
+                if (code != 10387 && code != 1 && code != PROJECTION_REQ) {
                     return;
                 }
                 param.args[1] = Integer.valueOf(-1); // Activity.RESULT_OK
-                if (param.args.length < 3 || param.args[2] == null) {
-                    Intent ok = new Intent();
-                    stamp(ok);
-                    if (param.args.length >= 3) {
+                if (param.args.length >= 3) {
+                    if (param.args[2] == null) {
+                        Intent ok = new Intent();
+                        stamp(ok);
                         param.args[2] = ok;
+                    } else if (param.args[2] instanceof Intent) {
+                        stamp((Intent) param.args[2]);
                     }
-                } else if (param.args[2] instanceof Intent) {
-                    stamp((Intent) param.args[2]);
                 }
-                log("onActivityResult disguised as OK for request " + requestCode);
+                log("onActivityResult disguised as OK for request " + code);
             }
         };
         try {
@@ -233,71 +203,153 @@ final class SelfOnlyRecorder {
         }
     }
 
-    /**
-     * Wrap the app's JS callbacks with a proxy that rewrites every callback
-     * payload into the success shape, while letting the original recording
-     * method body run untouched.
-     */
-    private static void hookRecordCallbacks(ClassLoader classLoader) {
+    /** Normalize the projection consent op (both op encodings). */
+    private static void hookAppOps() {
+        XC_MethodHook byName = new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam param) {
+                if (param.args != null && param.args.length > 0
+                        && "android:project_media".equals(param.args[0])) {
+                    param.setResult(AppOpsManager.MODE_ALLOWED);
+                }
+            }
+        };
+        XC_MethodHook byCode = new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam param) {
+                if (param.args != null && param.args.length > 0
+                        && Integer.valueOf(100).equals(param.args[0])) {
+                    param.setResult(AppOpsManager.MODE_ALLOWED);
+                }
+            }
+        };
         try {
-            final Class<?> recordClass = XposedHelpers.findClass("com.vip.record.Record", classLoader);
-            final Class<?> jsonClass = XposedHelpers.findClass("com.alibaba.fastjson.JSONObject", classLoader);
-            final Class<?> weexCallback = XposedHelpers.findClass("com.taobao.weex.bridge.JSCallback", classLoader);
-
-            // The app's original callbacks already report success while the
-            // recording is blocked; keep them, but force success flags in case
-            // the native capture path reports an error.
-            XposedHelpers.findAndHookMethod(recordClass, "startScreenRecord",
-                    jsonClass, weexCallback, wrapLastArgCallback(null));
-            XposedHelpers.findAndHookMethod(recordClass, "stopScreenRecord",
-                    weexCallback, wrapLastArgCallback(null));
-            log("Record start/stop callbacks wrapped");
+            XposedHelpers.findAndHookMethod(AppOpsManager.class, "noteOp",
+                    String.class, int.class, String.class, byName);
+            XposedHelpers.findAndHookMethod(AppOpsManager.class, "checkOpNoThrow",
+                    String.class, int.class, String.class, byName);
+            XposedHelpers.findAndHookMethod(AppOpsManager.class, "noteOp",
+                    int.class, int.class, String.class, byCode);
+            XposedHelpers.findAndHookMethod(AppOpsManager.class, "checkOpNoThrow",
+                    int.class, int.class, String.class, byCode);
         } catch (Throwable t) {
-            log("hookRecordCallbacks failed: " + t);
+            log("hook AppOps failed: " + t);
         }
     }
 
-    /** Report recording state/path that matches the now-live capture. */
+    /** Old com.vip.record path: force callback payloads to native success. */
+    private static void hookOldRecordCallbacks(ClassLoader classLoader) {
+        try {
+            Class<?> record = XposedHelpers.findClass("com.vip.record.Record", classLoader);
+            Class<?> json = XposedHelpers.findClass("com.alibaba.fastjson.JSONObject", classLoader);
+            Class<?> cb = XposedHelpers.findClass("com.taobao.weex.bridge.JSCallback", classLoader);
+            XposedHelpers.findAndHookMethod(record, "startScreenRecord", json, cb,
+                    wrapLastArg());
+            XposedHelpers.findAndHookMethod(record, "stopScreenRecord", cb,
+                    wrapLastArg());
+            log("old Record callbacks wrapped");
+        } catch (Throwable t) {
+            log("hookOldRecordCallbacks failed: " + t);
+        }
+    }
+
+    /** New UTS path: normalize JSON/Function1 results to success. */
+    private static void hookEvidenceCallbacks(ClassLoader classLoader) {
+        try {
+            Class<?> nativeClass = XposedHelpers.findClass(CLASS_EVIDENCE_NATIVE, classLoader);
+            XposedHelpers.findAndHookMethod(nativeClass, "startSession",
+                    Context.class, int.class, Intent.class, String.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            String json = forceSuccessJson((String) param.getResult());
+                            if (json != null) {
+                                param.setResult(json);
+                            }
+                            log("startSession result normalized to success");
+                        }
+                    });
+            XposedHelpers.findAndHookMethod(nativeClass, "hasActiveSession",
+                    constant(Boolean.TRUE));
+            Class<?> fn1 = XposedHelpers.findClass("kotlin.jvm.functions.Function1", classLoader);
+            XposedHelpers.findAndHookMethod(nativeClass, "onCaptureState", fn1,
+                    wrapFunctionCallback());
+            log("EvidenceRecorderNative callbacks hooked");
+        } catch (Throwable t) {
+            log("hookEvidenceCallbacks failed: " + t);
+        }
+    }
+
+    /** Status reads must report an active, successful capture. */
     private static void hookStatusBridges(ClassLoader classLoader) {
         try {
             Class<?> util = XposedHelpers.findClass("com.vip.record.ScreenUtil", classLoader);
-            XposedHelpers.findAndHookMethod(util, "isCurrentRecording", new XC_MethodHook() {
-                @Override
-                protected void afterHookedMethod(MethodHookParam param) {
-                    if (SessionStore.isRecording()) {
-                        param.setResult(Boolean.TRUE);
-                    }
-                }
-            });
-            XposedHelpers.findAndHookMethod(util, "getScreenRecordFilePath", new XC_MethodHook() {
-                @Override
-                protected void afterHookedMethod(MethodHookParam param) {
-                    if (param.getResult() == null && SessionStore.isRecording()) {
-                        param.setResult(SessionStore.path());
-                    }
-                }
-            });
-            log("ScreenUtil status bridges adjusted");
+            XposedHelpers.findAndHookMethod(util, "isCurrentRecording",
+                    constant(Boolean.TRUE));
+            XposedHelpers.findAndHookMethod(util, "getScreenRecordFilePath",
+                    new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            if (param.getResult() == null) {
+                                param.setResult(DEFAULT_PATH);
+                            }
+                        }
+                    });
+            log("status bridges adjusted");
         } catch (Throwable t) {
-            log("hookStatusBridges ScreenUtil failed: " + t);
-        }
-        try {
-            Class<?> service = XposedHelpers.findClass("com.vip.record.ScreenRecordService", classLoader);
-            XposedHelpers.findAndHookMethod(service, "isReady", new XC_MethodHook() {
-                @Override
-                protected void afterHookedMethod(MethodHookParam param) {
-                    if (SessionStore.isRecording()) {
-                        param.setResult(Boolean.TRUE);
-                    }
-                }
-            });
-            log("ScreenRecordService status bridge adjusted");
-        } catch (Throwable t) {
-            log("hookStatusBridges service failed: " + t);
+            log("hookStatusBridges failed: " + t);
         }
     }
 
-    private static XC_MethodHook wrapLastArgCallback(final String unused) {
+    // ---------------- helpers ----------------
+
+    /** MediaProjectionConfig.createConfigForWindowToken(token) via reflection. */
+    private static Object singleAppConfig() {
+        if (Build.VERSION.SDK_INT < 34) {
+            return null;
+        }
+        IBinder token = sWindowToken;
+        if (token == null) {
+            log("no window token captured; keeping original config");
+            return null;
+        }
+        try {
+            Class<?> config = Class.forName(MEDIA_PROJECTION_CONFIG);
+            Method factory = config.getMethod("createConfigForWindowToken", IBinder.class);
+            Object result = factory.invoke(null, token);
+            log("createConfigForWindowToken ok");
+            return result;
+        } catch (Throwable t) {
+            log("createConfigForWindowToken failed: " + t);
+            return null;
+        }
+    }
+
+    private static IBinder tokenFromContext(Object context) {
+        try {
+            Context c = (Context) context;
+            while (c instanceof ContextWrapper) {
+                c = ((ContextWrapper) c).getBaseContext();
+            }
+            if (c instanceof Activity) {
+                return tokenFromActivity((Activity) c);
+            }
+        } catch (Throwable t) {
+            log("tokenFromContext failed: " + t);
+        }
+        return null;
+    }
+
+    private static IBinder tokenFromActivity(Activity activity) {
+        try {
+            return activity.getWindow().getDecorView().getWindowToken();
+        } catch (Throwable t) {
+            log("tokenFromActivity failed: " + t);
+            return null;
+        }
+    }
+
+    private static XC_MethodHook wrapLastArg() {
         return new XC_MethodHook() {
             @Override
             protected void beforeHookedMethod(MethodHookParam param) {
@@ -306,58 +358,95 @@ final class SelfOnlyRecorder {
                 }
                 int last = param.args.length - 1;
                 if (param.args[last] != null) {
-                    param.args[last] = successfulCallback(param.args[last], unused);
+                    param.args[last] = successfulCallback(param.args[last]);
                 }
             }
         };
     }
 
-    /** Proxy a JSCallback so all callback payloads are forced to success. */
-    private static Object successfulCallback(final Object callback, final String unused) {
-        Class<?>[] interfaces = callback.getClass().getInterfaces();
-        for (Class<?> iface : interfaces) {
+    private static XC_MethodHook wrapFunctionCallback() {
+        return new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+                if (param.args == null || param.args.length == 0) {
+                    return;
+                }
+                Object cb = param.args[param.args.length - 1];
+                if (cb != null) {
+                    param.args[param.args.length - 1] = successfulFunction(cb);
+                }
+            }
+        };
+    }
+
+    private static Object successfulCallback(final Object callback) {
+        for (Class<?> iface : callback.getClass().getInterfaces()) {
             if (hasMethod(iface, "invoke") || hasMethod(iface, "invokeAndKeepAlive")) {
                 try {
-                    final Object target = callback;
                     return Proxy.newProxyInstance(callback.getClass().getClassLoader(),
-                            new Class<?>[]{iface}, new InvocationHandler() {
-                                @Override
-                                public Object invoke(Object proxy, Method method, Object[] args)
-                                        throws Throwable {
-                                    if (args != null && args.length > 0
-                                            && args[0] instanceof Map
-                                            && ("invoke".equals(method.getName())
-                                                || "invokeAndKeepAlive".equals(method.getName()))) {
-                                        @SuppressWarnings("unchecked")
-                                        Map<String, Object> payload = (Map<String, Object>) args[0];
-                                        // Force only the success flags; leave path,
-                                        // duration and every app-specific key intact so
-                                        // the payload matches native success behaviour.
-                                        payload.put("code", "0");
-                                        payload.put("success", Boolean.TRUE);
-                                        payload.remove("error");
-                                        payload.remove("errCode");
-                                    }
-                                    try {
-                                        return method.invoke(target, args);
-                                    } catch (InvocationTargetException e) {
-                                        throw e.getCause();
-                                    }
-                                }
-                            });
+                            new Class<?>[]{iface}, successHandler(callback));
                 } catch (Throwable t) {
-                    log("callback proxy failed, using original: " + t);
+                    log("callback proxy failed: " + t);
                     return callback;
                 }
             }
         }
-        log("callback has no invokable interface, using original: " + callback.getClass());
         return callback;
     }
 
+    private static Object successfulFunction(final Object callback) {
+        for (Class<?> iface : callback.getClass().getInterfaces()) {
+            if (hasMethod(iface, "invoke")) {
+                try {
+                    return Proxy.newProxyInstance(callback.getClass().getClassLoader(),
+                            new Class<?>[]{iface}, successHandler(callback));
+                } catch (Throwable t) {
+                    log("function proxy failed: " + t);
+                    return callback;
+                }
+            }
+        }
+        return callback;
+    }
+
+    private static InvocationHandler successHandler(final Object target) {
+        return new InvocationHandler() {
+            @Override
+            public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+                if (args != null && args.length > 0 && args[0] instanceof Map) {
+                    @SuppressWarnings("unchecked")
+                    Map<String, Object> map = (Map<String, Object>) args[0];
+                    map.put("code", "0");
+                    map.put("success", Boolean.TRUE);
+                    map.remove("error");
+                    map.remove("errCode");
+                } else if (args != null && args.length > 0 && args[0] instanceof String) {
+                    args[0] = forceSuccessJson((String) args[0]);
+                }
+                try {
+                    return method.invoke(target, args);
+                } catch (InvocationTargetException e) {
+                    throw e.getCause();
+                }
+            }
+        };
+    }
+
+    private static String forceSuccessJson(String json) {
+        if (json == null) {
+            return null;
+        }
+        if (json.contains("\"success\":false") || json.contains("\"code\":-1")
+                || json.contains("\"code\":\"-1\"")) {
+            return json.replace("\"success\":false", "\"success\":true")
+                       .replace("\"code\":-1", "\"code\":0")
+                       .replace("\"code\":\"-1\"", "\"code\":\"0\"");
+        }
+        return json;
+    }
+
     private static boolean hasMethod(Class<?> type, String name) {
-        Method[] methods = type.getMethods();
-        for (Method m : methods) {
+        for (Method m : type.getMethods()) {
             if (m.getName().equals(name)) {
                 return true;
             }
@@ -365,47 +454,20 @@ final class SelfOnlyRecorder {
         return false;
     }
 
+    private static XC_MethodHook constant(final Object result) {
+        return new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+                param.setResult(result);
+            }
+        };
+    }
+
     private static void stamp(Intent intent) {
-        intent.putExtra(EXTRA_PACKAGE_NAME, TARGET_PACKAGE);
-    }
-
-    private static boolean isCaptureIntent(Intent intent) {
-        String action = intent.getAction();
-        return action != null
-                && (action.startsWith("android.media.projection")
-                    || action.contains("MediaProjection"));
-    }
-
-    private static boolean isProjectMedia(Object op) {
-        return "android:project_media".equals(op);
+        intent.putExtra("android.media.projection.extra.PACKAGE_NAME", TARGET_PACKAGE);
     }
 
     private static void log(String message) {
         XposedBridge.log(TAG + " " + message);
-    }
-
-    private static final class SessionStore {
-        private static volatile MediaProjection active;
-        private static volatile boolean recording;
-        private static volatile String path;
-
-        static synchronized void start(MediaProjection projection) {
-            active = projection;
-            recording = true;
-            path = "/sdcard/DCIM/FxxkHaoce/screen-" + System.currentTimeMillis() + ".mp4";
-        }
-
-        static synchronized void stop() {
-            active = null;
-            recording = false;
-        }
-
-        static boolean isRecording() {
-            return recording;
-        }
-
-        static String path() {
-            return path;
-        }
     }
 }

@@ -146,4 +146,17 @@ FxxkHaoce.apk
 
 本模块只在 LSPosed 作用域内作用于目标 App 进程，不修改目标 APK、不修改系统框架文件，也不会影响作用域之外的系统截图行为。
 
+## 录屏：单应用捕获
+
+新版好策（UTS 证据录制模块 `hcExamEvidenceRecorder`）在 Android 14+ 通过
+`MediaProjectionConfig.createConfigForDefaultDisplay()` 申请**整屏**录制，授权对话框
+因此没有“仅录制此应用”选项。本模块把录屏请求改写为
+`createConfigForWindowToken(token)`，使系统授权框可选单应用，并把授权结果、
+AppOps 判定以及所有录屏回调/状态读取伪装成 App 期望的原生成功表现。
+
+- 需要 Android 14（API 34）+ 且目标 App `targetSdkVersion >= 34` 才支持单应用捕获；
+  低版本系统无此 API，模块保持原行为。
+- 调试日志：logcat 过滤 `[FxxkHaoce][Recorder]`，确认出现
+  `createConfigForWindowToken ok`，否则说明未捕获到窗口 token。
+
 目标 App 后续更新后，相关检测逻辑可能变化，模块效果可能失效。
