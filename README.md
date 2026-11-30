@@ -150,9 +150,10 @@ FxxkHaoce.apk
 
 新版好策（UTS 证据录制模块 `hcExamEvidenceRecorder`）在 Android 14+ 通过
 `MediaProjectionConfig.createConfigForDefaultDisplay()` 申请**整屏**录制，授权对话框
-因此没有“仅录制此应用”选项。本模块把录屏请求改写为
-`createConfigForWindowToken(token)`，使系统授权框可选单应用，并把授权结果、
-AppOps 判定以及所有录屏回调/状态读取伪装成 App 期望的原生成功表现。
+因此没有“选择一个应用”选项。本模块把录屏请求改写为
+`MediaProjectionConfig.createConfigForUserChoice()`，使授权框呈现全部可选项（含
+“选择一个应用”），同时清除好策窗口的 `FLAG_SECURE`，并把录屏回调/状态读取
+伪装成 App 期望的原生成功表现。
 
 - 需要 Android 14（API 34）+ 且目标 App `targetSdkVersion >= 34` 才支持单应用捕获；
   低版本系统无此 API，模块保持原行为。
@@ -162,7 +163,7 @@ AppOps 判定以及所有录屏回调/状态读取伪装成 App 期望的原生�
   hook `PackageManager.getProperty` 为目标包伪造该 property。
 - 同时清除好策窗口的 `FLAG_SECURE`，否则 secure 窗口同样会被判定为不支持单应用录制。
 - 调试日志：目标进程过滤 `[FxxkHaoce][Recorder]`，SystemUI 进程过滤
-  `[FxxkHaoce][SysUI]`；确认 `createConfigForWindowToken ok` 与
-  `spoofed PROPERTY_SUPPORTS_SINGLE_APP_CAPTURE=true`。重启 SystemUI 或手机后生效。
+  `[FxxkHaoce][SysUI]`；确认 `createConfigForUserChoice ok` 与
+  `swapped config -> createConfigForUserChoice`。重启 SystemUI 或手机后生效。
 
 目标 App 后续更新后，相关检测逻辑可能变化，模块效果可能失效。

@@ -2,13 +2,11 @@ package com.ysj.fxxk.haoce;
 
 import android.app.Activity;
 import android.content.Context;
-import android.content.ContextWrapper;
 import android.content.Intent;
 import android.media.projection.MediaProjection;
 import android.media.projection.MediaProjectionManager;
 import android.os.Build;
 import android.os.Bundle;
-import android.os.IBinder;
 import android.view.Window;
 
 import java.lang.reflect.InvocationHandler;
@@ -32,10 +30,11 @@ import de.robv.android.xposed.XposedHelpers;
  *  - old path: com.vip.record.ScreenUtil.startScreenRecord(Activity,int)
  *      calls MediaProjectionManager.createScreenCaptureIntent() (no config).
  *
- * Fix: capture the caller Activity's window token, then swap the config passed
- * to MediaProjectionManager.createScreenCaptureIntent(config) for
- * createConfigForWindowToken(token), which makes the consent dialog offer the
- * single-app ("this application only") target.
+ * Fix: swap the config passed to MediaProjectionManager.createScreenCaptureIntent(config)
+ * for MediaProjectionConfig.createConfigForUserChoice() (API 34+), which makes
+ * the consent dialog present all options including "select an app". The
+ * app's original createConfigForDefaultDisplay() config restricts capture to
+ * the whole screen and disables the per-app option.
  */
 final class SelfOnlyRecorder {
     private static final String TAG = "[FxxkHaoce][Recorder]";
@@ -54,10 +53,6 @@ final class SelfOnlyRecorder {
     // an app as "not supported". HaoCe sets this via Record.setWindowSecure.
     private static final int FLAG_SECURE = 0x00002000;
 
-    // Window token of the resumed Activity; captured on onResume and also from
-    // the caller Context, consumed when the config overload is invoked.
-    private static volatile IBinder sWindowToken;
-    private static volatile Activity sResumedActivity;
 
     private SelfOnlyRecorder() {
     }
@@ -65,8 +60,6 @@ final class SelfOnlyRecorder {
     static void install(ClassLoader classLoader) {
         hookActivityResume();
         hookSecureFlag(classLoader);
-        hookEvidenceCreateIntent(classLoader);
-        hookOldRecordEntry(classLoader);
         hookMediaProjectionManager();
         // NOTE: do NOT hook AppOps.checkOpNoThrow(noteOp) or force
         // onActivityResult to OK. The app reads "android:project_media" via
@@ -79,21 +72,14 @@ final class SelfOnlyRecorder {
         log("installed (single-app window-token projection + callback disguise)");
     }
 
-    /**
-     * Track the resumed Activity so a window token is always available when
-     * the app builds a capture intent from an application Context.
-     */
+    /** Keep the resumed Activity's window non-secure (single-app capture prerequisite). */
     private static void hookActivityResume() {
         try {
             XposedHelpers.findAndHookMethod(Activity.class, "onResume", new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
                     if (param.thisObject instanceof Activity) {
-                        Activity a = (Activity) param.thisObject;
-                        sWindowToken = tokenFromActivity(a);
-                        sResumedActivity = a;
-                        // Ensure the window is not secure when capture starts.
-                        clearSecureFlag(a);
+                        clearSecureFlag((Activity) param.thisObject);
                     }
                 }
             });
@@ -157,61 +143,6 @@ final class SelfOnlyRecorder {
         }
     }
 
-    /**
-     * New UTS path entry. Capture the window token from the passed Context
-     * before the app builds its capture intent.
-     */
-    private static void hookEvidenceCreateIntent(ClassLoader classLoader) {
-        try {
-            Class<?> nativeClass = XposedHelpers.findClass(CLASS_EVIDENCE_NATIVE, classLoader);
-            XposedHelpers.findAndHookMethod(nativeClass, "createScreenCaptureIntent",
-                    Context.class, new XC_MethodHook() {
-                        @Override
-                        protected void beforeHookedMethod(MethodHookParam param) {
-                            if (param.args != null && param.args.length > 0) {
-                                IBinder token = tokenFromContext(param.args[0]);
-                                if (token == null) {
-                                    token = sWindowToken;
-                                }
-                                if (token != null) {
-                                    sWindowToken = token;
-                                    log("captured window token for EvidenceRecorderNative");
-                                } else {
-                                    log("WARNING: no window token available at capture-intent time");
-                                }
-                            }
-                        }
-                    });
-            log("hook EvidenceRecorderNative.createScreenCaptureIntent ok");
-        } catch (Throwable t) {
-            log("hook EvidenceRecorderNative.createScreenCaptureIntent failed: " + t);
-        }
-    }
-
-    /** Old path entry. Capture the window token from the Activity argument. */
-    private static void hookOldRecordEntry(ClassLoader classLoader) {
-        try {
-            Class<?> util = XposedHelpers.findClass("com.vip.record.ScreenUtil", classLoader);
-            XposedHelpers.findAndHookMethod(util, "startScreenRecord",
-                    Activity.class, int.class, new XC_MethodHook() {
-                        @Override
-                        protected void beforeHookedMethod(MethodHookParam param) {
-                            if (param.args != null && param.args.length > 0
-                                    && param.args[0] instanceof Activity) {
-                                IBinder token = tokenFromActivity((Activity) param.args[0]);
-                                if (token != null) {
-                                    sWindowToken = token;
-                                    log("captured window token from ScreenUtil activity");
-                                }
-                            }
-                        }
-                    });
-            log("hook ScreenUtil.startScreenRecord ok");
-        } catch (Throwable t) {
-            log("hook ScreenUtil.startScreenRecord failed: " + t);
-        }
-    }
-
     /** The real enforcement point: swap config and stamp the resulting intent. */
     private static void hookMediaProjectionManager() {
         // No-config overload (old path / legacy devices).
@@ -242,7 +173,7 @@ final class SelfOnlyRecorder {
                             Object single = singleAppConfig();
                             if (single != null && param.args != null && param.args.length > 0) {
                                 param.args[0] = single;
-                                log("swapped config -> createConfigForWindowToken");
+                                log("swapped config -> createConfigForUserChoice");
                             }
                         }
 
@@ -326,48 +257,26 @@ final class SelfOnlyRecorder {
 
     // ---------------- helpers ----------------
 
-    /** MediaProjectionConfig.createConfigForWindowToken(token) via reflection. */
+    /**
+     * MediaProjectionConfig.createConfigForUserChoice() (API 34+).
+     * This is the real API that makes the consent dialog present all capture
+     * options, including "select an app". createConfigForWindowToken() does
+     * NOT exist in the public framework API; using it left the app's original
+     * createConfigForDefaultDisplay() config in place, which disabled the
+     * per-app option ("app not supported").
+     */
     private static Object singleAppConfig() {
         if (Build.VERSION.SDK_INT < 34) {
             return null;
         }
-        IBinder token = sWindowToken;
-        if (token == null) {
-            log("no window token captured; keeping original config");
-            return null;
-        }
         try {
             Class<?> config = Class.forName(MEDIA_PROJECTION_CONFIG);
-            Method factory = config.getMethod("createConfigForWindowToken", IBinder.class);
-            Object result = factory.invoke(null, token);
-            log("createConfigForWindowToken ok");
+            Method factory = config.getMethod("createConfigForUserChoice");
+            Object result = factory.invoke(null);
+            log("createConfigForUserChoice ok");
             return result;
         } catch (Throwable t) {
-            log("createConfigForWindowToken failed: " + t);
-            return null;
-        }
-    }
-
-    private static IBinder tokenFromContext(Object context) {
-        try {
-            Context c = (Context) context;
-            while (c instanceof ContextWrapper) {
-                c = ((ContextWrapper) c).getBaseContext();
-            }
-            if (c instanceof Activity) {
-                return tokenFromActivity((Activity) c);
-            }
-        } catch (Throwable t) {
-            log("tokenFromContext failed: " + t);
-        }
-        return null;
-    }
-
-    private static IBinder tokenFromActivity(Activity activity) {
-        try {
-            return activity.getWindow().getDecorView().getWindowToken();
-        } catch (Throwable t) {
-            log("tokenFromActivity failed: " + t);
+            log("createConfigForUserChoice failed: " + t);
             return null;
         }
     }
