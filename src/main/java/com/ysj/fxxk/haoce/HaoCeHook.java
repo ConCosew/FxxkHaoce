@@ -211,17 +211,24 @@ public final class HaoCeHook implements IXposedHookLoadPackage {
     }
 
     private static void hookAccessibilitySettingsJump() {
+        // Context.startActivity is abstract and cannot be hooked directly;
+        // hooking Activity's overrides covers the app's calls. Keep each hook
+        // in its own try so one missing overload does not abort the rest.
+        tryHook(Activity.class, "startActivity",
+                blockAccessibilitySettingsIntent(), Intent.class);
+        tryHook(Activity.class, "startActivity",
+                blockAccessibilitySettingsIntent(), Intent.class, android.os.Bundle.class);
+    }
+
+    private static void tryHook(Class<?> clazz, String method, XC_MethodHook hook,
+                                Class<?>... params) {
         try {
-            XposedHelpers.findAndHookMethod(Activity.class, "startActivity",
-                    Intent.class, blockAccessibilitySettingsIntent());
-            XposedHelpers.findAndHookMethod(Activity.class, "startActivity",
-                    Intent.class, android.os.Bundle.class, blockAccessibilitySettingsIntent());
-            XposedHelpers.findAndHookMethod(Context.class, "startActivity",
-                    Intent.class, blockAccessibilitySettingsIntent());
-            XposedHelpers.findAndHookMethod(Context.class, "startActivity",
-                    Intent.class, android.os.Bundle.class, blockAccessibilitySettingsIntent());
+            Object[] args = new Object[params.length + 1];
+            System.arraycopy(params, 0, args, 0, params.length);
+            args[params.length] = hook; // callback must be the last vararg
+            XposedHelpers.findAndHookMethod(clazz, method, args);
         } catch (Throwable t) {
-            log("settings jump hooks failed: " + t);
+            log("hook " + clazz.getSimpleName() + "." + method + " skipped: " + t);
         }
     }
 
@@ -328,7 +335,11 @@ public final class HaoCeHook implements IXposedHookLoadPackage {
 
             log("YiDian screenshot hooks installed");
         } catch (Throwable t) {
-            log("YiDian screenshot hooks failed: " + t);
+            if (t.getClass().getName().contains("ClassNotFound")) {
+                log("YiDian screenshot class absent in this build; skipped");
+            } else {
+                log("YiDian screenshot hooks failed: " + t);
+            }
         }
     }
 

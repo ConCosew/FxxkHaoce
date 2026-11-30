@@ -1,7 +1,6 @@
 package com.ysj.fxxk.haoce;
 
 import android.app.Activity;
-import android.app.AppOpsManager;
 import android.content.Context;
 import android.content.ContextWrapper;
 import android.content.Intent;
@@ -46,27 +45,53 @@ final class SelfOnlyRecorder {
     private static final String MEDIA_PROJECTION_CONFIG =
             "android.media.projection.MediaProjectionConfig";
 
-    private static final int PROJECTION_REQ = 1001;
     private static final String DEFAULT_PATH =
             "/sdcard/DCIM/FxxkHaoce/screen-" + System.currentTimeMillis() + ".mp4";
 
-    // Window token of the Activity that requested capture; captured before the
-    // app builds the intent, consumed when the config overload is invoked.
+    // Window token of the resumed Activity; captured on onResume and also from
+    // the caller Context, consumed when the config overload is invoked.
     private static volatile IBinder sWindowToken;
+    private static volatile Activity sResumedActivity;
 
     private SelfOnlyRecorder() {
     }
 
     static void install(ClassLoader classLoader) {
+        hookActivityResume();
         hookEvidenceCreateIntent(classLoader);
         hookOldRecordEntry(classLoader);
         hookMediaProjectionManager();
-        hookActivityResult();
-        hookAppOps();
+        // NOTE: do NOT hook AppOps.checkOpNoThrow(noteOp) or force
+        // onActivityResult to OK. The app reads "android:project_media" via
+        // checkOpNoThrow in checkProjectionPermission(); returning ALLOWED
+        // makes it believe projection is already granted, so it skips the
+        // consent dialog and then silently fails with projection_data_missing.
         hookOldRecordCallbacks(classLoader);
         hookEvidenceCallbacks(classLoader);
         hookStatusBridges(classLoader);
         log("installed (single-app window-token projection + callback disguise)");
+    }
+
+    /**
+     * Track the resumed Activity so a window token is always available when
+     * the app builds a capture intent from an application Context.
+     */
+    private static void hookActivityResume() {
+        try {
+            XposedHelpers.findAndHookMethod(Activity.class, "onResume", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    if (param.thisObject instanceof Activity) {
+                        Activity a = (Activity) param.thisObject;
+                        sWindowToken = tokenFromActivity(a);
+                        sResumedActivity = a;
+                    }
+                }
+            });
+            log("hook Activity.onResume ok");
+        } catch (Throwable t) {
+            log("hook Activity.onResume failed: " + t);
+        }
     }
 
     /**
@@ -82,9 +107,14 @@ final class SelfOnlyRecorder {
                         protected void beforeHookedMethod(MethodHookParam param) {
                             if (param.args != null && param.args.length > 0) {
                                 IBinder token = tokenFromContext(param.args[0]);
+                                if (token == null) {
+                                    token = sWindowToken;
+                                }
                                 if (token != null) {
                                     sWindowToken = token;
-                                    log("captured window token from EvidenceRecorderNative context");
+                                    log("captured window token for EvidenceRecorderNative");
+                                } else {
+                                    log("WARNING: no window token available at capture-intent time");
                                 }
                             }
                         }
@@ -166,77 +196,6 @@ final class SelfOnlyRecorder {
         }
     }
 
-    /** Force screen-record consent results to RESULT_OK with a bound intent. */
-    private static void hookActivityResult() {
-        XC_MethodHook hook = new XC_MethodHook() {
-            @Override
-            protected void beforeHookedMethod(MethodHookParam param) {
-                if (param.args == null || param.args.length < 2) {
-                    return;
-                }
-                Object req = param.args[0];
-                if (!(req instanceof Integer)) {
-                    return;
-                }
-                int code = (Integer) req;
-                if (code != 10387 && code != 1 && code != PROJECTION_REQ) {
-                    return;
-                }
-                param.args[1] = Integer.valueOf(-1); // Activity.RESULT_OK
-                if (param.args.length >= 3) {
-                    if (param.args[2] == null) {
-                        Intent ok = new Intent();
-                        stamp(ok);
-                        param.args[2] = ok;
-                    } else if (param.args[2] instanceof Intent) {
-                        stamp((Intent) param.args[2]);
-                    }
-                }
-                log("onActivityResult disguised as OK for request " + code);
-            }
-        };
-        try {
-            XposedHelpers.findAndHookMethod(Activity.class, "onActivityResult",
-                    int.class, int.class, Intent.class, hook);
-        } catch (Throwable t) {
-            log("hook Activity.onActivityResult failed: " + t);
-        }
-    }
-
-    /** Normalize the projection consent op (both op encodings). */
-    private static void hookAppOps() {
-        XC_MethodHook byName = new XC_MethodHook() {
-            @Override
-            protected void afterHookedMethod(MethodHookParam param) {
-                if (param.args != null && param.args.length > 0
-                        && "android:project_media".equals(param.args[0])) {
-                    param.setResult(AppOpsManager.MODE_ALLOWED);
-                }
-            }
-        };
-        XC_MethodHook byCode = new XC_MethodHook() {
-            @Override
-            protected void afterHookedMethod(MethodHookParam param) {
-                if (param.args != null && param.args.length > 0
-                        && Integer.valueOf(100).equals(param.args[0])) {
-                    param.setResult(AppOpsManager.MODE_ALLOWED);
-                }
-            }
-        };
-        try {
-            XposedHelpers.findAndHookMethod(AppOpsManager.class, "noteOp",
-                    String.class, int.class, String.class, byName);
-            XposedHelpers.findAndHookMethod(AppOpsManager.class, "checkOpNoThrow",
-                    String.class, int.class, String.class, byName);
-            XposedHelpers.findAndHookMethod(AppOpsManager.class, "noteOp",
-                    int.class, int.class, String.class, byCode);
-            XposedHelpers.findAndHookMethod(AppOpsManager.class, "checkOpNoThrow",
-                    int.class, int.class, String.class, byCode);
-        } catch (Throwable t) {
-            log("hook AppOps failed: " + t);
-        }
-    }
-
     /** Old com.vip.record path: force callback payloads to native success. */
     private static void hookOldRecordCallbacks(ClassLoader classLoader) {
         try {
@@ -269,8 +228,9 @@ final class SelfOnlyRecorder {
                             log("startSession result normalized to success");
                         }
                     });
-            XposedHelpers.findAndHookMethod(nativeClass, "hasActiveSession",
-                    constant(Boolean.TRUE));
+            // NOTE: do NOT force hasActiveSession=true here. The app uses it
+            // to decide whether a session is already running; forcing true
+            // makes it skip the consent flow and report session_conflict.
             Class<?> fn1 = XposedHelpers.findClass("kotlin.jvm.functions.Function1", classLoader);
             XposedHelpers.findAndHookMethod(nativeClass, "onCaptureState", fn1,
                     wrapFunctionCallback());
