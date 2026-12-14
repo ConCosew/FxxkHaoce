@@ -67,6 +67,7 @@ public final class HaoCeHook implements IXposedHookLoadPackage {
         SelfOnlyRecorder.install(lpparam.classLoader);
         CutScreenHook.install(lpparam.classLoader);
         ForegroundPackageHook.install();
+        SurveillanceGuardHook.install(lpparam.classLoader);
         hookStartupToast();
     }
 
