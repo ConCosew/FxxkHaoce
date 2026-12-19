@@ -17,11 +17,12 @@ import de.robv.android.xposed.XposedHelpers;
  *  - android.view.PixelCopy.request (captures window pixels directly)
  *  - android.media.AudioRecord.startRecording / read (evidence mic audio)
  *  - android.hardware.Camera.open (legacy camera API)
- *  - android.location.LocationManager.requestLocationUpdates / getLastKnownLocation
  *  - android.content.ClipboardManager.getPrimaryClip
  *  - android.hardware.SensorManager.registerListener
- *  - android.telephony.TelephonyManager.getDeviceId / getImei / getSubscriberId
  *  - com.vip.record.Record.shotScreen() / shotScreenCamera()
+ *
+ * Device identity (IMEI/MEID/IMSI/MAC/serial) and location are intentionally
+ * NOT hooked: the app reads the real device values.
  *
  * Native side: none of the app's .so files export Java_ JNI entry points that
  * perform capture (only libuts-runtime regex and libdcblur blur do). So there is
@@ -29,7 +30,6 @@ import de.robv.android.xposed.XposedHelpers;
  */
 final class SurveillanceGuardHook {
     private static final String TAG = "[FxxkHaoce][Guard]";
-    private static final String FAKE_ID = "000000000000000";
 
     private SurveillanceGuardHook() {
     }
@@ -39,10 +39,8 @@ final class SurveillanceGuardHook {
         blockPixelCopy();
         blockAudio();
         blockCamera();
-        blockLocation();
         blockClipboard();
         blockSensors();
-        fakeTelephony();
         blockRecordShots(classLoader);
         log("installed");
     }
@@ -200,38 +198,6 @@ final class SurveillanceGuardHook {
         }
     }
 
-    private static void blockLocation() {
-        try {
-            Class<?> lm = XposedHelpers.findClass("android.location.LocationManager", null);
-            Class<?> ll = XposedHelpers.findClass("android.location.LocationListener", null);
-            XC_MethodHook noop = new XC_MethodHook() {
-                @Override
-                protected void beforeHookedMethod(MethodHookParam param) {
-                    param.setResult(null);
-                }
-            };
-            try {
-                XposedHelpers.findAndHookMethod(lm, "requestLocationUpdates",
-                        String.class, long.class, float.class, ll, noop);
-            } catch (Throwable ignored) {
-            }
-            try {
-                XposedHelpers.findAndHookMethod(lm, "requestLocationUpdates",
-                        String.class, long.class, float.class, ll,
-                        XposedHelpers.findClass("android.os.Looper", null), noop);
-            } catch (Throwable ignored) {
-            }
-            try {
-                XposedHelpers.findAndHookMethod(lm, "getLastKnownLocation",
-                        String.class, noop);
-            } catch (Throwable ignored) {
-            }
-            log("location requests suppressed");
-        } catch (Throwable t) {
-            log("blockLocation failed: " + t);
-        }
-    }
-
     private static void blockClipboard() {
         try {
             Class<?> cm = XposedHelpers.findClass("android.content.ClipboardManager", null);
@@ -273,32 +239,6 @@ final class SurveillanceGuardHook {
             log("sensor listeners blocked");
         } catch (Throwable t) {
             log("blockSensors failed: " + t);
-        }
-    }
-
-    private static void fakeTelephony() {
-        try {
-            Class<?> tm = XposedHelpers.findClass("android.telephony.TelephonyManager", null);
-            XC_MethodHook fake = new XC_MethodHook() {
-                @Override
-                protected void beforeHookedMethod(MethodHookParam param) {
-                    param.setResult(FAKE_ID);
-                }
-            };
-            for (String m : new String[]{"getDeviceId", "getImei", "getSubscriberId",
-                    "getMeid", "getSimSerialNumber"}) {
-                try {
-                    XposedHelpers.findAndHookMethod(tm, m, fake);
-                } catch (Throwable ignored) {
-                }
-                try {
-                    XposedHelpers.findAndHookMethod(tm, m, int.class, fake);
-                } catch (Throwable ignored) {
-                }
-            }
-            log("telephony identifiers faked");
-        } catch (Throwable t) {
-            log("fakeTelephony failed: " + t);
         }
     }
 
